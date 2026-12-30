@@ -140,3 +140,61 @@ test('export → import merge round-trips and matches groups by name', () => {
   assert.throws(() => C.importJSON('{"nope":1}', s, 'merge'), /snippets/);
   assert.throws(() => C.importJSON('not json', s, 'merge'));
 });
+
+test('drop-down lists: parse entries, bind variables, apply picks', () => {
+  const ssh = C.parseEntries('prod | host=10.0.0.5; port=22; user=ubuntu; key=~/.ssh/prod.pem\ndev | host=dev.local; port=2222; user=me; key=~/.ssh/dev');
+  const os = C.parseEntries('ubuntu:24.04\nDebian | debian:12');
+  assert.deepEqual(os[1], { label: 'Debian', values: { value: 'debian:12' } });
+  assert.equal(C.entriesToText(os), 'ubuntu:24.04\nDebian | debian:12');
+  const state = C.normalize({ lists: [{ name: 'ssh', entries: ssh }, { name: 'images', entries: os }], groups: [], snippets: [
+    { id: 's1', command: 'ssh -i {{key@ssh}} -p {{port@ssh}} {{user@ssh}}@{{host@ssh}}', lastPicks: { ssh: 'dev' } },
+    { id: 's2', command: 'docker run -it {{os@images}} {{shell:bash}}' },
+  ] });
+  const [s1, s2] = state.snippets;
+  assert.deepEqual(C.parseVars(s1.command).map((v) => v.list), ['ssh', 'ssh', 'ssh', 'ssh']);
+  assert.equal(C.bindings(s1.command, state.lists).length, 1);
+  const picks = C.initialPicks(s1, state.lists);
+  assert.equal(picks.ssh, 'dev');
+  assert.equal(C.fill(s1.command, C.applyPicks(s1, state.lists, picks, {})), 'ssh -i ~/.ssh/dev -p 2222 me@dev.local');
+  assert.equal(C.fill(s1.command, C.applyPicks(s1, state.lists, { ssh: 'prod' }, {})), 'ssh -i ~/.ssh/prod.pem -p 22 ubuntu@10.0.0.5');
+  assert.equal(C.fill(s2.command, C.applyPicks(s2, state.lists, C.initialPicks(s2, state.lists), {})), 'docker run -it ubuntu:24.04 bash');
+  // missing list -> plain text field
+  assert.equal(C.bindings('x {{a@nope}}', state.lists).length, 0);
+});
+
+test('lists survive snippet edits, export/import and are managed by name', () => {
+  let st = C.addList(C.emptyState(), 'images').state;
+  st = C.updateList(st, 'images', { entries: C.parseEntries('alpine:3.20') });
+  assert.equal(C.addList(st, 'images').list, null);
+  st = C.upsertSnippet(st, { name: 'run', command: 'docker run {{os@images}}' }).state;
+  assert.equal(st.lists.length, 1);
+  const back = C.importJSON(C.exportJSON(st), C.emptyState(), 'merge').state;
+  assert.equal(back.lists[0].entries[0].label, 'alpine:3.20');
+  st = C.updateList(st, 'images', { name: 'bad name' });
+  assert.equal(st.lists[0].name, 'images');
+  assert.equal(C.deleteList(st, 'images').lists.length, 0);
+});
+
+test('the entry label can be used as a variable named label', () => {
+  const state = C.normalize({ lists: [{ name: 'images', entries: C.parseEntries('Rocky 9 | rockylinux:9') }], groups: [], snippets: [
+    { id: 's1', command: 'docker run --name {{label@images}} {{image@images}}' },
+  ] });
+  const [s1] = state.snippets;
+  assert.equal(C.fill(s1.command, C.applyPicks(s1, state.lists, C.initialPicks(s1, state.lists), {})), 'docker run --name Rocky 9 rockylinux:9');
+});
+
+test('{{name:@list.field}} defaults a text variable from the picked entry and stops following once edited', () => {
+  const state = C.normalize({ lists: [{ name: 'images', entries: C.parseEntries('rocky9 | rockylinux:9\nubuntu | ubuntu:24.04') }], groups: [], snippets: [
+    { id: 's1', command: 'docker run --name {{name:@images.label}} {{image@images}}' },
+  ] });
+  const [s1] = state.snippets;
+  assert.deepEqual(C.parseVars(s1.command).map((v) => [v.name, v.def, v.from && v.from.field]), [['name', null, 'label'], ['image', null, undefined]]);
+  assert.equal(C.bindings(s1.command, state.lists)[0].vars.join(), 'image');
+  assert.equal(C.initialValues(s1).name, '');
+  const v0 = C.applyPicks(s1, state.lists, { images: 'rocky9' }, C.initialValues(s1));
+  assert.equal(C.fill(s1.command, v0), 'docker run --name rocky9 rockylinux:9');
+  const v1 = C.applyPicks(s1, state.lists, { images: 'ubuntu' }, v0);
+  assert.equal(C.fill(s1.command, v1), 'docker run --name ubuntu ubuntu:24.04');
+  const v2 = C.applyPicks(s1, state.lists, { images: 'rocky9' }, Object.assign({}, v1, { name: 'postgres' }), new Set(['name']));
+  assert.equal(C.fill(s1.command, v2), 'docker run --name postgres rockylinux:9');
+});

@@ -14,14 +14,14 @@ export class SnippetsPanel {
     this.root = root;
     this.state = C.emptyState();
     this.ui = {
-      view: "list", // list | edit | vars | groups | io
+      view: "list", // list | edit | vars | groups | lists | io
       q: "",
       group: "all",
       collapsed: new Set(),
       target: "focused",
       panes: [],
       draft: null, // snippet being edited
-      run: null, // { id, action, values, error }
+      run: null, // { id, action, values, picks, error }
       io: { text: "", mode: "merge" },
       notice: null, // { kind: "ok" | "error", text }
     };
@@ -86,7 +86,7 @@ export class SnippetsPanel {
 
   render() {
     this.closeMenu();
-    const views = { list: this.viewList, edit: this.viewEdit, vars: this.viewVars, groups: this.viewGroups, io: this.viewIO };
+    const views = { list: this.viewList, edit: this.viewEdit, vars: this.viewVars, groups: this.viewGroups, lists: this.viewLists, io: this.viewIO };
     this.root.innerHTML = (views[this.ui.view] || this.viewList).call(this);
     this.afterRender();
   }
@@ -132,6 +132,7 @@ export class SnippetsPanel {
       `<span class="sn-target-icon" aria-hidden="true">${svg("terminal", 12)}</span>` +
       `<label for="target" class="sr-only">Send to</label>${this.targetSelect()}` +
       `<button class="mx-icon-btn" data-act="groups" aria-label="Manage groups" title="Manage groups">${svg("folder")}</button>` +
+      `<button class="mx-icon-btn" data-act="lists" aria-label="Manage drop-down lists" title="Drop-down lists">${svg("list")}</button>` +
       `<button class="mx-icon-btn" data-act="io" aria-label="Import or export" title="Import / Export">${svg("importExport")}</button>` +
       `</div>`
     );
@@ -216,7 +217,8 @@ export class SnippetsPanel {
       `<textarea class="mx-textarea sn-code" id="f-cmd" data-draft="command" rows="5" spellcheck="false" ` +
       `placeholder="cd ~/projects/web-app&#10;docker compose logs -f {{service}}">${esc(d.command)}</textarea>` +
       `<span class="sn-hint">Each line runs in order. Use <span class="sn-mono sn-var">{{name}}</span> or ` +
-      `<span class="sn-mono sn-var">{{name:default}}</span> for values asked at run time.</span>` +
+      `<span class="sn-mono sn-var">{{name:default}}</span> for values asked at run time, ` +
+      `<span class="sn-mono sn-var">{{name@list}}</span> to choose from a drop-down list.</span>` +
       `<span class="sn-error" id="cmd-error"></span>` +
       `<div class="sn-chips" id="vars-detected">${this.varsDetected(C.parseVars(d.command))}</div></div>` +
       `<div class="sn-row-2">` +
@@ -249,7 +251,14 @@ export class SnippetsPanel {
   }
 
   varsDetected(vars) {
-    return vars.map((v) => `<span class="mx-badge sn-mono">${esc(v.name)}${v.def ? " = " + esc(v.def) : ""}</span>`).join("");
+    return vars
+      .map((v) => {
+        const ref = v.list || (v.from && v.from.list);
+        const tag = v.list ? ` ▾ ${esc(v.list)}` : v.from ? ` ← ${esc(v.from.list)}.${esc(v.from.field)}` : "";
+        const missing = ref && !C.findList(this.state.lists, ref) ? " (no such list)" : "";
+        return `<span class="mx-badge sn-mono">${esc(v.name)}${tag}${missing}${v.def ? " = " + esc(v.def) : ""}</span>`;
+      })
+      .join("");
   }
 
   secretHTML(what) {
@@ -266,20 +275,35 @@ export class SnippetsPanel {
       this.ui.view = "list";
       return this.viewList();
     }
-    const vars = C.parseVars(s.command);
+    const bound = C.bindings(s.command, this.state.lists);
+    // Fields follow the order of the command: a drop-down sits where its first variable appears.
+    const shown = new Set();
+    const fields = C.parseVars(s.command)
+      .map((v, i) => {
+        const b = bound.find((x) => x.vars.includes(v.name));
+        if (b) {
+          if (shown.has(b.list)) return "";
+          shown.add(b.list);
+          return (
+            `<div class="sn-field"><label for="p-${i}" class="sn-mono">${esc(b.list)}</label>` +
+            `<select class="mx-select" id="p-${i}" data-pick="${esc(b.list)}">` +
+            b.entries.map((e) => `<option value="${esc(e.label)}"${this.ui.run.picks[b.list] === e.label ? " selected" : ""}>${esc(e.label)}</option>`).join("") +
+            `</select><span class="sn-hint">Sets ${b.vars.map((n) => `<span class="sn-mono">${esc(n)}</span>`).join(", ")}</span></div>`
+          );
+        }
+        return (
+          `<div class="sn-field"><label for="v-${i}" class="sn-mono">${esc(v.name)}</label>` +
+          `<input class="mx-input sn-code" id="v-${i}" data-var="${esc(v.name)}"${C.isSensitiveVar(v.name) ? ' type="password"' : ""} ` +
+          `value="${esc(this.ui.run.values[v.name] || "")}" placeholder="${esc(v.def || (v.from ? `${v.from.list}.${v.from.field}` : "required"))}" autocomplete="off" spellcheck="false"></div>`
+        );
+      })
+      .join("");
     const label = ACTION_LABELS[this.ui.run.action];
     return (
       this.subHeader(s.name) +
       `<form class="sn-form" id="vars-form" novalidate>` +
       `<div class="sn-preview" id="vars-preview">${esc(C.fill(s.command, this.ui.run.values))}</div>` +
-      vars
-        .map(
-          (v, i) =>
-            `<div class="sn-field"><label for="v-${i}" class="sn-mono">${esc(v.name)}</label>` +
-            `<input class="mx-input sn-code" id="v-${i}" data-var="${esc(v.name)}"${C.isSensitiveVar(v.name) ? ' type="password"' : ""} ` +
-            `value="${esc(this.ui.run.values[v.name] || "")}" placeholder="${esc(v.def || "required")}" autocomplete="off" spellcheck="false"></div>`,
-        )
-        .join("") +
+      fields +
       `<span class="sn-hint">Enter: ${esc(label)} · ⌥↵ insert · ⌘↵ new tab. Values are remembered per snippet, ` +
       `except names containing pass, secret, token or key.</span>` +
       `<span class="sn-error" id="vars-error">${esc(this.ui.run.error || "")}</span>` +
@@ -290,6 +314,71 @@ export class SnippetsPanel {
       `<button class="mx-btn" data-act="var-go" data-action="insert">${svg("insert")}Insert</button>` +
       `<button class="mx-btn mx-btn-primary" data-act="var-go" data-action="run">${svg("play")}Run</button></div>`
     );
+  }
+
+  viewLists() {
+    const lists = this.state.lists;
+    return (
+      this.subHeader("Drop-down lists", `<button class="mx-btn" data-act="list-add">${svg("plus")}Add list</button>`) +
+      `<div class="sn-form">` +
+      `<span class="sn-hint">Use a list in a snippet as <span class="sn-mono sn-var">{{os@images}}</span>. Each entry has a label and one or more fields. ` +
+      `Variables bound to the same list are all set by one choice; each takes the field with its own name (else <span class="sn-mono">value</span>).</span>` +
+      (lists.length ? "" : `<div class="mx-empty"><div class="mx-empty-copy">No lists yet.</div></div>`) +
+      lists.map((l, i) => this.listCardHTML(l, i)).join("") +
+      `</div>`
+    );
+  }
+
+  listCardHTML(l, i) {
+    const fields = C.listFields(l);
+    const cols = fields.length ? fields : ["value"];
+    const name = esc(l.name);
+    return (
+      `<div class="sn-group-row">` +
+      `<div class="sn-group-line">` +
+      `<label class="sr-only" for="l-${i}">List name</label>` +
+      `<input class="mx-input sn-grow sn-mono" id="l-${i}" data-list-name="${name}" value="${name}" autocomplete="off" spellcheck="false">` +
+      `<button class="mx-icon-btn sn-danger" data-act="list-del" data-name="${name}" aria-label="Delete list ${name}">${svg("trash")}</button>` +
+      `</div>` +
+      l.entries
+        .map(
+          (e, n) =>
+            `<div class="sn-entry">` +
+            `<div class="sn-group-line">` +
+            `<label class="sr-only" for="e-${i}-${n}">Label</label>` +
+            `<input class="mx-input sn-grow" id="e-${i}-${n}" data-cell data-list="${name}" data-idx="${n}" data-field="__label" value="${esc(e.label)}" placeholder="Label" autocomplete="off">` +
+            `<button class="mx-icon-btn sn-danger" data-act="entry-del" data-list="${name}" data-idx="${n}" aria-label="Delete entry ${esc(e.label)}">${svg("trash")}</button>` +
+            `</div>` +
+            cols
+              .map(
+                (f, k) =>
+                  `<div class="sn-kv"><label class="sn-mono" for="e-${i}-${n}-${k}">${esc(f)}</label>` +
+                  `<input class="mx-input sn-code" id="e-${i}-${n}-${k}" data-cell data-list="${name}" data-idx="${n}" data-field="${esc(f)}" value="${esc(e.values[f] || "")}" autocomplete="off" spellcheck="false"></div>`,
+              )
+              .join("") +
+            `</div>`,
+        )
+        .join("") +
+      `<div class="sn-group-line">` +
+      `<button class="mx-btn" data-act="entry-add" data-list="${name}">${svg("plus")}Add entry</button><span class="mx-spacer"></span>` +
+      `<label class="sr-only" for="nf-${i}">New field name</label>` +
+      `<input class="mx-input sn-mono sn-field-new" id="nf-${i}" placeholder="new field" autocomplete="off" spellcheck="false">` +
+      `<button class="mx-btn" data-act="field-add" data-list="${name}" data-input="nf-${i}">Add field</button>` +
+      `</div>` +
+      (fields.length > 1 || (fields.length === 1 && fields[0] !== "value")
+        ? `<div class="sn-chips">${fields.map((f) => `<button class="mx-badge sn-mono sn-chip" data-act="field-del" data-list="${name}" data-field="${esc(f)}" title="Remove field ${esc(f)} from every entry">${esc(f)} ×</button>`).join("")}</div>`
+        : "") +
+      `<details class="sn-bulk"><summary class="sn-hint">Edit as text</summary>` +
+      `<textarea class="mx-textarea sn-code" data-list-entries="${name}" rows="4" spellcheck="false" aria-label="Entries of ${name} as text" ` +
+      `placeholder="ubuntu:24.04&#10;Debian | debian:12&#10;prod | host=10.0.0.5; port=22">${esc(C.entriesToText(l.entries))}</textarea>` +
+      `<span class="sn-hint">One entry per line: <span class="sn-mono">value</span>, <span class="sn-mono">label | value</span> or <span class="sn-mono">label | field=value; field=value</span>.</span>` +
+      `</details></div>`
+    );
+  }
+
+  /** Copies of a list's entries for editing. */
+  cloneEntries(name) {
+    return C.findList(this.state.lists, name).entries.map((e) => ({ label: e.label, values: Object.assign({}, e.values) }));
   }
 
   viewGroups() {
@@ -372,7 +461,8 @@ export class SnippetsPanel {
 
   startRun(s, action) {
     if (C.parseVars(s.command).length) {
-      this.ui.run = { id: s.id, action, values: C.initialValues(s), error: "" };
+      const picks = C.initialPicks(s, this.state.lists);
+      this.ui.run = { id: s.id, action, picks, edited: new Set(), values: C.applyPicks(s, this.state.lists, picks, C.initialValues(s)), error: "" };
       this.ui.view = "vars";
       this.render();
       return;
@@ -390,7 +480,7 @@ export class SnippetsPanel {
     }
     try {
       const res = await B.execute(s, values, action, this.ui.target);
-      await this.persist(C.recordUse(this.state, s.id, values));
+      await this.persist(C.recordUse(this.state, s.id, values, this.ui.run && this.ui.run.id === s.id ? this.ui.run.picks : undefined));
       const verb = action === "insert" ? "Inserted" : action === "tab" ? "Opened" : "Ran";
       B.toast(`${verb} “${s.name}”`, `in ${res.where}`);
       if (this.ui.view !== "list") this.backToList();
@@ -605,6 +695,7 @@ export class SnippetsPanel {
       case "back":
         return this.backToList();
       case "groups":
+      case "lists":
       case "io":
         this.ui.view = act;
         return this.render();
@@ -630,6 +721,61 @@ export class SnippetsPanel {
         return this.duplicate(this.ui.draft.id, true);
       case "delete":
         return this.deleteSnippet(this.byId(this.ui.draft.id));
+      case "list-add": {
+        let n = 1;
+        while (C.findList(this.state.lists, `list${n}`)) n++;
+        await this.persist(C.addList(this.state, `list${n}`).state);
+        this.render();
+        const inputs = this.root.querySelectorAll("[data-list-name]");
+        const last = inputs[inputs.length - 1];
+        if (last) (last.focus(), last.select());
+        return;
+      }
+      case "list-del": {
+        const used = this.state.snippets.filter((x) => C.parseVars(x.command).some((v) => v.list && v.list.toLowerCase() === el.dataset.name.toLowerCase())).length;
+        const message = used ? `${used} snippet(s) use it and will ask for plain text instead.` : "No snippet uses it.";
+        if (!(await B.confirm(`Delete list “${el.dataset.name}”?`, message, "Delete"))) return;
+        await this.persist(C.deleteList(this.state, el.dataset.name));
+        return this.render();
+      }
+      case "entry-add": {
+        const entries = this.cloneEntries(el.dataset.list);
+        const cols = C.listFields(C.findList(this.state.lists, el.dataset.list));
+        let n = entries.length + 1;
+        while (entries.some((x) => x.label === `entry ${n}`)) n++;
+        entries.push({ label: `entry ${n}`, values: Object.fromEntries((cols.length ? cols : ["value"]).map((f) => [f, ""])) });
+        await this.persist(C.updateList(this.state, el.dataset.list, { entries }));
+        this.render();
+        const inputs = this.root.querySelectorAll(`[data-field="__label"]`);
+        const last = Array.from(inputs).filter((x) => x.dataset.list === el.dataset.list).pop();
+        if (last) (last.focus(), last.select());
+        return;
+      }
+      case "entry-del": {
+        const entries = this.cloneEntries(el.dataset.list);
+        entries.splice(Number(el.dataset.idx), 1);
+        await this.persist(C.updateList(this.state, el.dataset.list, { entries }));
+        return this.render();
+      }
+      case "field-add": {
+        const input = this.$(el.dataset.input);
+        const f = input.value.trim();
+        const entries = this.cloneEntries(el.dataset.list);
+        if (!/^[A-Za-z_][\w-]*$/.test(f)) return this.notify("error", "Field names need letters, digits, _ or -.");
+        if (entries.some((x) => f in x.values)) return this.notify("error", `Field “${f}” already exists.`);
+        if (!entries.length) entries.push({ label: "entry 1", values: {} });
+        // The placeholder "value" column goes away once a named field replaces it.
+        if (entries.every((x) => Object.keys(x.values).every((k) => k === "value") && !x.values.value)) for (const e of entries) delete e.values.value;
+        for (const e of entries) e.values[f] = "";
+        await this.persist(C.updateList(this.state, el.dataset.list, { entries }));
+        return this.render();
+      }
+      case "field-del": {
+        const entries = this.cloneEntries(el.dataset.list);
+        for (const e of entries) delete e.values[el.dataset.field];
+        await this.persist(C.updateList(this.state, el.dataset.list, { entries }));
+        return this.render();
+      }
       case "group-add": {
         await this.persist(C.addGroup(this.state, "New group").state);
         this.render();
@@ -720,8 +866,19 @@ export class SnippetsPanel {
       if (t.dataset.draft === "groupId") this.$("new-group-field").hidden = t.value !== "__new";
       return;
     }
+    if (t.dataset.pick && run) {
+      run.picks[t.dataset.pick] = t.value;
+      const snip = this.byId(run.id);
+      run.values = C.applyPicks(snip, this.state.lists, run.picks, run.values, run.edited);
+      for (const input of this.root.querySelectorAll("[data-var]")) input.value = run.values[input.dataset.var] || "";
+      run.error = "";
+      this.$("vars-error").textContent = "";
+      this.$("vars-preview").textContent = C.fill(snip.command, run.values);
+      return;
+    }
     if (t.dataset.var && run) {
       run.values[t.dataset.var] = t.value;
+      run.edited.add(t.dataset.var);
       run.error = "";
       this.$("vars-error").textContent = "";
       this.$("vars-preview").textContent = C.fill(this.byId(run.id).command, run.values);
@@ -737,6 +894,34 @@ export class SnippetsPanel {
 
   async onChange(e) {
     const t = e.target;
+    if (t.dataset.listName !== undefined) {
+      const wanted = t.value.trim();
+      const ok = /^[A-Za-z_][\w-]*$/.test(wanted) && !(wanted.toLowerCase() !== t.dataset.listName.toLowerCase() && C.findList(this.state.lists, wanted));
+      await this.persist(C.updateList(this.state, t.dataset.listName, { name: wanted }));
+      if (!ok) this.notify("error", "List names need letters, digits, _ or -, and must be unique.");
+      return this.render();
+    }
+    if (t.dataset.cell !== undefined) {
+      const idx = Number(t.dataset.idx);
+      const entries = this.cloneEntries(t.dataset.list);
+      if (t.dataset.field === "__label") {
+        const label = t.value.trim();
+        if (!label || entries.some((x, n) => n !== idx && x.label === label)) {
+          this.notify("error", "Every entry needs a unique label.");
+          return this.render();
+        }
+        entries[idx].label = label;
+      } else {
+        entries[idx].values[t.dataset.field] = t.value;
+      }
+      await this.persist(C.updateList(this.state, t.dataset.list, { entries }));
+      return;
+    }
+    if (t.dataset.listEntries !== undefined) {
+      await this.persist(C.updateList(this.state, t.dataset.listEntries, { entries: C.parseEntries(t.value) }));
+      return this.render();
+    }
+    if (t.dataset.pick) return this.onInput(e);
     if (t.dataset.groupName) {
       const name = t.value.trim();
       if (name) await this.persist(C.updateGroup(this.state, t.dataset.groupName, { name }));
