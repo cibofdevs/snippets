@@ -107,6 +107,33 @@ export async function resolvePane(target) {
   return panes.find((p) => p.isFocused) || null;
 }
 
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/**
+ * panes.send fails with "pane surface not ready" while the terminal is hidden or
+ * still starting. Focus the pane (which shows its tab) and retry for up to ~3 s.
+ */
+async function sendToPane(id, text) {
+  let focused = false;
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await api().panes.send(id, text);
+    } catch (err) {
+      const notReady = /not ready/i.test(String(err?.message || err));
+      if (!notReady || attempt >= 15) throw err;
+      if (!focused) {
+        focused = true;
+        try {
+          await api().panes.focus(id);
+        } catch {
+          /* keep retrying */
+        }
+      }
+      await sleep(200);
+    }
+  }
+}
+
 /**
  * Sends a snippet to a terminal.
  * action: "run" (type + Enter per line) | "insert" (type only) | "tab" (new terminal tab).
@@ -123,9 +150,9 @@ export async function execute(snippet, values, action, target) {
     throw new Error("No terminal to send to. Click a terminal pane first, or pick one at the bottom of the panel.");
   }
   if (action === "insert") {
-    await api().panes.send(pane.id, Core.toInsertText(command));
+    await sendToPane(pane.id, Core.toInsertText(command));
   } else {
-    for (const line of Core.splitLines(command)) await api().panes.send(pane.id, line + "\r");
+    for (const line of Core.splitLines(command)) await sendToPane(pane.id, line + "\r");
   }
   return { where: pane.title || "terminal", pane };
 }
