@@ -12,6 +12,7 @@ Snippets live in color-coded groups, can contain variables that are filled in at
 - **Three ways to send** — *Run* (type and press Enter), *Insert* (type without running) or *New tab* (run in a fresh terminal tab)
 - **Multi-line snippets** — each line runs in order
 - **Variables** — `{{name}}` or `{{name:default}}`, prompted before sending; recent values are remembered per snippet
+- **Drop-down lists** — define lists of images, hosts, environments… and pick from them with `{{name@list}}`; one choice can fill several variables
 - **Quick run** — Muxy's native picker lists every snippet, most recent first, from anywhere in Muxy (<kbd>⌘</kbd> <kbd>⌥</kbd> <kbd>S</kbd>)
 - **Right-click menu** — run, insert, edit, duplicate, copy or delete a snippet in place
 - **Secret guard** — warns before you save something that looks like a password, token, API key or URL credential
@@ -64,6 +65,39 @@ kubectl -n {{namespace}} rollout restart deployment/{{deployment}}
 - Values are remembered per snippet, **except** for variables whose name contains `pass`, `pwd`, `secret`, `token` or `key`. Those are never stored, and the panel masks them while you type.
 - In the panel, all variables are asked in one form. Quick run asks for them one by one with Muxy's native prompt; leave a prompt empty to use the value shown as its placeholder. Native prompts do not mask input.
 
+### Drop-down lists
+
+Instead of typing a value, pick it from a list you maintain. Open **Drop-down lists** (the list icon at the bottom of the panel), add a list and give it entries, then bind a variable to it with `@`:
+
+```bash
+docker run -it --rm {{os@images}} bash
+ssh -i {{key@ssh}} -p {{port@ssh}} {{user@ssh}}@{{host@ssh}}
+```
+
+- Each entry has a **label** (what you see in the drop-down) and one or more **fields** (what is inserted). Add entries and fields with the form; **Edit as text** is a faster way to paste many entries.
+- A list used by a single variable, like `images`, normally has one field called `value`: label `Ubuntu 24.04`, value `ubuntu:24.04`.
+- Variables bound to the **same list** share one drop-down. Choosing the `prod` entry of `ssh` sets `host`, `port`, `user` and `key` together, because each variable takes the field with its own name (falling back to the `value` field). Use as many fields as you need.
+- The entry's **label** is available too: name the variable `label` (`{{label@images}}`). A field called `label` takes precedence.
+- **Editable defaults from a list:** `{{name:@images.label}}` is a normal text input whose default is the picked entry's label (or any field: `{{name:@images.host}}`). It follows the drop-down until you type in it; then your text stays. Use it when you want a sensible default you can overwrite, such as a container name:
+
+  ```bash
+  docker run --name {{name:@images.label}} -it --rm {{image@images}}
+  ```
+
+  The list must be used by a `{{var@images}}` in the same snippet. These defaults aren't remembered between runs; they always start from the picked entry.
+- The run form shows the final command as a live preview. The last entry you chose is remembered per snippet.
+- Quick run asks for each list with Muxy's searchable picker, last used entry first.
+- If a variable points at a list that is missing or empty, the snippet asks for plain text instead. Renaming a list does not update the snippets that use it.
+- Lists are stored as plain JSON next to your snippets, so don't put passwords in them. Keep key *paths*, not key contents.
+
+Text format, one entry per line (a bare line is both label and value; `label | value` separates them; `label | field=value; field=value` sets several fields):
+
+```text
+ubuntu:24.04
+Debian 12 | debian:12
+prod | host=10.0.0.5; port=22; user=ubuntu; key=~/.ssh/prod.pem
+```
+
 ### Run a snippet
 
 | Action | How |
@@ -111,13 +145,19 @@ Snippets are stored locally with Muxy's extension storage as **unencrypted JSON*
 
 ### Import / Export format
 
-Use **Import / Export** at the bottom of the panel to back up or move snippets. Importing can *merge* (groups are matched by name, snippets by ID) or *replace* everything.
+Use **Import / Export** at the bottom of the panel to back up or move snippets. Drop-down lists are included. Importing can *merge* (groups and lists are matched by name, snippets by ID) or *replace* everything.
 
 ```json
 {
   "version": 1,
   "groups": [
     { "id": "g_docker", "name": "Docker", "color": "#7aa2f7" }
+  ],
+  "lists": [
+    {
+      "name": "images",
+      "entries": [{ "label": "Ubuntu 24.04", "values": { "value": "ubuntu:24.04" } }]
+    }
   ],
   "snippets": [
     {

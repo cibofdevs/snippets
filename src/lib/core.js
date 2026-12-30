@@ -5,8 +5,12 @@ const SCHEMA_VERSION = 1;
 const ACTIONS = ['run', 'insert', 'tab'];
 const COLORS = ['#7aa2f7', '#ff9e64', '#73daca', '#bb9af7', '#9ece6a', '#f7768e', '#e0af68', '#7dcfff'];
 const UNGROUPED = '__ungrouped';
-// {{name}} or {{name:default value}}
-const VAR_RE = /\{\{\s*([A-Za-z_][\w-]*)\s*(?::([^}]*))?\}\}/g;
+// {{name}}, {{name:default value}}, {{name@list}} or {{name@list:default value}}
+// `@list` binds the variable to a drop-down list (see "drop-down lists" below).
+const VAR_RE = /\{\{\s*([A-Za-z_][\w-]*)\s*(?:@([A-Za-z_][\w-]*)\s*)?(?::([^}]*))?\}\}/g;
+// {{name:@list.field}}: a text variable whose default follows the picked entry of a list
+const FROM_RE = /^@([A-Za-z_][\w-]*)\.([A-Za-z_][\w-]*)$/;
+const NAME_RE = /^[A-Za-z_][\w-]*$/;
 const SENSITIVE_VAR = /pass|pwd|secret|token|key/i;
 
 function uid(prefix) {
@@ -22,7 +26,7 @@ function firstLine(text) {
 }
 
 function emptyState() {
-  return { version: SCHEMA_VERSION, groups: [], snippets: [] };
+  return { version: SCHEMA_VERSION, groups: [], lists: [], snippets: [] };
 }
 
 /** Variables whose values are never remembered and are masked while typing. */
@@ -36,6 +40,39 @@ function sanitizeVars(v) {
   for (const [k, val] of Object.entries(v)) {
     if (/^[A-Za-z_][\w-]*$/.test(k) && typeof val === 'string' && !SENSITIVE_VAR.test(k)) out[k] = val.slice(0, 500);
   }
+  return out;
+}
+
+/** Drop-down lists: [{ name, entries: [{ label, values: { field: value } }] }] */
+function normalizeLists(raw) {
+  const out = [];
+  const seen = new Set();
+  for (const l of Array.isArray(raw) ? raw : []) {
+    if (!l || typeof l.name !== 'string') continue;
+    const name = l.name.trim();
+    if (!NAME_RE.test(name) || seen.has(name.toLowerCase())) continue;
+    seen.add(name.toLowerCase());
+    const entries = [];
+    for (const e of Array.isArray(l.entries) ? l.entries : []) {
+      if (!e || typeof e !== 'object') continue;
+      const values = {};
+      for (const [k, v] of Object.entries(e.values && typeof e.values === 'object' ? e.values : {})) {
+        if (NAME_RE.test(k) && typeof v === 'string') values[k] = v.replace(/\r?\n/g, ' ').slice(0, 500);
+      }
+      let label = typeof e.label === 'string' ? e.label.trim() : '';
+      if (!label) label = values.value || Object.values(values)[0] || '';
+      if (!label || entries.some((x) => x.label === label)) continue;
+      entries.push({ label: label.slice(0, 120), values });
+    }
+    out.push({ name, entries });
+  }
+  return out;
+}
+
+function sanitizePicks(p) {
+  const out = {};
+  if (!p || typeof p !== 'object') return out;
+  for (const [k, v] of Object.entries(p)) if (NAME_RE.test(k) && typeof v === 'string') out[k] = v.slice(0, 120);
   return out;
 }
 
@@ -55,6 +92,7 @@ function normalize(raw) {
       color: isColor(g.color) ? g.color : COLORS[out.groups.length % COLORS.length]
     });
   }
+  out.lists = normalizeLists(raw.lists);
   const sSeen = new Set();
   for (const s of Array.isArray(raw.snippets) ? raw.snippets : []) {
     if (!s || typeof s.command !== 'string' || !s.command.trim()) continue;
@@ -70,6 +108,7 @@ function normalize(raw) {
       action: ACTIONS.includes(s.action) ? s.action : 'run',
       description: typeof s.description === 'string' ? s.description.slice(0, 500) : '',
       lastVars: sanitizeVars(s.lastVars),
+      lastPicks: sanitizePicks(s.lastPicks),
       updatedAt: Number.isFinite(s.updatedAt) ? s.updatedAt : 0
     });
   }
@@ -81,9 +120,16 @@ function normalize(raw) {
 /** Unique variables in order of appearance: [{ name, def }] */
 function parseVars(command) {
   const seen = new Map();
-  String(command || '').replace(VAR_RE, (_, name, def) => {
-    if (!seen.has(name)) seen.set(name, { name, def: def !== undefined ? def.trim() : null });
-    else if (seen.get(name).def === null && def !== undefined) seen.get(name).def = def.trim();
+  String(command || '').replace(VAR_RE, (_, name, list, def) => {
+    if (!seen.has(name)) seen.set(name, { name, def: null });
+    const v = seen.get(name);
+    if (def !== undefined) {
+      const d = def.trim();
+      const m = FROM_RE.exec(d);
+      if (m) { if (!v.from) v.from = { list: m[1], field: m[2] }; }
+      else if (v.def === null) v.def = d;
+    }
+    if (list && !v.list) v.list = list;
     return '';
   });
   return Array.from(seen.values());
@@ -105,10 +151,112 @@ function fill(command, values) {
   return String(command || '').replace(VAR_RE, (_, name) => valueFor(vars.get(name), values));
 }
 
+// ---------- drop-down lists ----------
+
+function findList(lists, name) {
+  return (lists || []).find((l) => l.name.toLowerCase() === String(name).toLowerCase()) || null;
+}
+
+/**
+ * Drop-downs a snippet needs: [{ list, vars: [name], entries }], in order of
+ * appearance. Variables bound to a list that is missing or empty are left out
+ * and fall back to a plain text field.
+ */
+function bindings(command, lists) {
+  const out = [];
+  for (const v of parseVars(command)) {
+    const ref = v.list || (v.from && v.from.list);
+    const list = ref && findList(lists, ref);
+    if (!list || !list.entries.length) continue;
+    let b = out.find((x) => x.list === list.name);
+    if (!b) out.push((b = { list: list.name, vars: [], entries: list.entries }));
+    // Variables with only a `:@list.field` default stay text inputs, so they are not "set by" the list.
+    if (v.list) b.vars.push(v.name);
+  }
+  return out;
+}
+
+/** Value of a variable for an entry: the field of the same name, the entry's label for `label`, else `value`. */
+function entryValue(entry, varName) {
+  if (varName === 'label' && typeof entry.values.label !== 'string') return entry.label;
+  const v = entry.values[varName];
+  return typeof v === 'string' ? v : typeof entry.values.value === 'string' ? entry.values.value : '';
+}
+
+/** Selected entry per bound list: the last pick if it still exists, else the first entry. */
+function initialPicks(snippet, lists) {
+  const picks = {};
+  for (const b of bindings(snippet.command, lists)) {
+    const last = snippet.lastPicks && snippet.lastPicks[b.list];
+    picks[b.list] = b.entries.some((e) => e.label === last) ? last : b.entries[0].label;
+  }
+  return picks;
+}
+
+/**
+ * Copies the picked entries' values over `values`. Returns a new object.
+ * `edited` names text variables the user changed by hand; their `:@list.field` default no longer follows the pick.
+ */
+function applyPicks(snippet, lists, picks, values, edited) {
+  const out = Object.assign({}, values);
+  const bound = bindings(snippet.command, lists);
+  const entryOf = (name) => {
+    const b = bound.find((x) => x.list.toLowerCase() === String(name).toLowerCase());
+    return b && (b.entries.find((e) => e.label === (picks || {})[b.list]) || b.entries[0]);
+  };
+  for (const b of bound) {
+    const entry = entryOf(b.list);
+    for (const name of b.vars) out[name] = entryValue(entry, name);
+  }
+  for (const v of parseVars(snippet.command)) {
+    if (!v.from || v.list || (edited && edited.has(v.name))) continue;
+    const entry = entryOf(v.from.list);
+    if (entry) out[v.name] = entryValue(entry, v.from.field);
+  }
+  return out;
+}
+
+/** Field names used by a list's entries, in order of first appearance. */
+function listFields(list) {
+  const out = [];
+  for (const e of (list && list.entries) || []) for (const k of Object.keys(e.values)) if (!out.includes(k)) out.push(k);
+  return out;
+}
+
+/** Entries are edited as text, one per line: `label | field=value; field=value`, or `value`, or `label | value`. */
+function parseEntries(text) {
+  const entries = [];
+  for (const raw of String(text || '').split('\n')) {
+    const line = raw.trim();
+    if (!line) continue;
+    const bar = line.indexOf('|');
+    if (bar < 0) { entries.push({ label: line, values: { value: line } }); continue; }
+    const label = line.slice(0, bar).trim();
+    const rest = line.slice(bar + 1).trim();
+    const values = {};
+    if (rest && !rest.includes('=')) values.value = rest;
+    else for (const part of rest.split(';')) {
+      const eq = part.indexOf('=');
+      if (eq > 0) values[part.slice(0, eq).trim()] = part.slice(eq + 1).trim();
+    }
+    entries.push({ label, values });
+  }
+  return normalizeLists([{ name: 'x', entries }])[0].entries;
+}
+
+function entriesToText(entries) {
+  return (entries || []).map((e) => {
+    const keys = Object.keys(e.values);
+    if (keys.length === 1 && keys[0] === 'value') return e.values.value === e.label ? e.label : `${e.label} | ${e.values.value}`;
+    return `${e.label} | ${keys.map((k) => `${k}=${e.values[k]}`).join('; ')}`;
+  }).join('\n');
+}
+
 /** Initial form values: last used values, then defaults. */
 function initialValues(snippet) {
   const out = {};
   for (const v of parseVars(snippet.command)) {
+    if (v.from && !v.list) { out[v.name] = ''; continue; } // follows the picked list entry
     const last = snippet.lastVars && snippet.lastVars[v.name];
     out[v.name] = typeof last === 'string' && last !== '' ? last : (v.def || '');
   }
@@ -237,7 +385,7 @@ function upsertSnippet(state, input) {
   for (const [k, v] of Object.entries(input || {})) if (v !== undefined) patch[k] = v;
   const existing = patch.id ? state.snippets.find((s) => s.id === patch.id) : null;
   const merged = Object.assign({}, existing || { id: uid('s'), lastVars: {} }, patch, { updatedAt: existing ? existing.updatedAt : now });
-  const next = normalize({ groups: state.groups, snippets: existing ? state.snippets.map((s) => (s.id === merged.id ? merged : s)) : state.snippets.concat([merged]) });
+  const next = normalize({ groups: state.groups, lists: state.lists, snippets: existing ? state.snippets.map((s) => (s.id === merged.id ? merged : s)) : state.snippets.concat([merged]) });
   return { state: next, snippet: next.snippets.find((s) => s.id === merged.id) };
 }
 
@@ -256,12 +404,41 @@ function deleteSnippet(state, id) {
 }
 
 /** Records a run: bumps recency and remembers non-sensitive variable values. */
-function recordUse(state, id, values) {
+function recordUse(state, id, values, picks) {
   return Object.assign({}, state, {
     snippets: state.snippets.map((s) =>
-      s.id === id ? Object.assign({}, s, { updatedAt: Date.now(), lastVars: Object.assign({}, s.lastVars, sanitizeVars(values)) }) : s
+      s.id === id
+        ? Object.assign({}, s, {
+            updatedAt: Date.now(),
+            lastVars: Object.assign({}, s.lastVars, sanitizeVars(values)),
+            lastPicks: Object.assign({}, s.lastPicks, sanitizePicks(picks))
+          })
+        : s
     )
   });
+}
+
+/** Adds an empty list (or returns the state unchanged if the name is invalid or taken). */
+function addList(state, name) {
+  const n = String(name || '').trim();
+  if (!NAME_RE.test(n) || findList(state.lists, n)) return { state, list: null };
+  const list = { name: n, entries: [] };
+  return { state: Object.assign({}, state, { lists: state.lists.concat([list]) }), list };
+}
+
+/** patch: { name?, entries? }. An invalid or duplicate new name is ignored. */
+function updateList(state, name, patch) {
+  const next = normalizeLists(state.lists.map((l) => {
+    if (l.name !== name) return l;
+    const wanted = patch.name === undefined ? '' : String(patch.name).trim();
+    const renamed = NAME_RE.test(wanted) && !findList(state.lists.filter((x) => x !== l), wanted);
+    return { name: renamed ? wanted : l.name, entries: patch.entries !== undefined ? patch.entries : l.entries };
+  }));
+  return Object.assign({}, state, { lists: next });
+}
+
+function deleteList(state, name) {
+  return Object.assign({}, state, { lists: state.lists.filter((l) => l.name !== name) });
 }
 
 function addGroup(state, name, color) {
@@ -272,6 +449,7 @@ function addGroup(state, name, color) {
 function updateGroup(state, id, patch) {
   return normalize({
     groups: state.groups.map((g) => (g.id === id ? Object.assign({}, g, patch, { id }) : g)),
+    lists: state.lists,
     snippets: state.snippets
   });
 }
@@ -282,6 +460,7 @@ function deleteGroup(state, id, moveTo) {
   return {
     version: SCHEMA_VERSION,
     groups: state.groups.filter((g) => g.id !== id),
+    lists: state.lists,
     snippets: state.snippets.map((s) => (s.groupId === id ? Object.assign({}, s, { groupId: target }) : s))
   };
 }
@@ -304,7 +483,8 @@ function exportJSON(state) {
     version: SCHEMA_VERSION,
     exportedAt: new Date().toISOString(),
     groups: clean.groups,
-    snippets: clean.snippets.map(({ lastVars, updatedAt, ...rest }) => rest)
+    lists: clean.lists,
+    snippets: clean.snippets.map(({ lastVars, lastPicks, updatedAt, ...rest }) => rest)
   }, null, 2);
 }
 
@@ -335,21 +515,25 @@ function importJSON(text, state, mode) {
       groupsAdded++;
     }
   }
+  // Lists are matched by name; the incoming entries win.
+  const lists = state.lists.filter((l) => !findList(incoming.lists, l.name)).concat(incoming.lists);
   const snippets = state.snippets.slice();
   let added = 0, updated = 0;
   for (const s of incoming.snippets) {
     const mapped = Object.assign({}, s, { groupId: s.groupId ? remap.get(s.groupId) || null : null });
     const i = snippets.findIndex((x) => x.id === s.id);
-    if (i >= 0) { snippets[i] = Object.assign({}, mapped, { lastVars: snippets[i].lastVars }); updated++; }
+    if (i >= 0) { snippets[i] = Object.assign({}, mapped, { lastVars: snippets[i].lastVars, lastPicks: snippets[i].lastPicks }); updated++; }
     else { snippets.push(mapped); added++; }
   }
-  return { state: normalize({ groups, snippets }), added, updated, groupsAdded };
+  return { state: normalize({ groups, lists, snippets }), added, updated, groupsAdded };
 }
 
 export {
   SCHEMA_VERSION, ACTIONS, COLORS, UNGROUPED,
   uid, emptyState, normalize,
   parseVars, missingVars, fill, initialValues,
+  findList, listFields, bindings, initialPicks, applyPicks, parseEntries, entriesToText,
+  addList, updateList, deleteList,
   splitLines, toInsertText, toTabCommand,
   looksSecret, isSensitiveVar,
   score, sections, rank, counts, groupById,

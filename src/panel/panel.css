@@ -222,3 +222,51 @@
   outline: 1.5px solid var(--muxy-accent);
   outline-offset: 1px;
 }
+
+/* Drop-down list editor */
+.sn-entry {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s2);
+  padding: var(--s3);
+  border: 1px solid var(--muxy-border);
+  border-radius: var(--radius-card);
+}
+
+.sn-kv {
+  display: grid;
+  grid-template-columns: 72px 1fr;
+  align-items: center;
+  gap: var(--s2);
+}
+
+.sn-kv label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--muxy-foreground-muted);
+}
+
+.sn-field-new {
+  width: 110px;
+}
+
+.sn-chip {
+  cursor: pointer;
+}
+
+.sn-bulk summary {
+  cursor: pointer;
+}
+
+.sn-bulk textarea {
+  margin-top: var(--s2);
+  width: 100%;
+}
+
+.sn-twisty svg {
+  transition: transform 0.12s ease;
+}
+
+.sn-twisty.is-collapsed svg {
+  transform: rotate(-90deg);
+}
